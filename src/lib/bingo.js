@@ -11,43 +11,126 @@ import { sendDiscord } from './webhooks';
 export const TEAM_COLORS = ['#ef4444', '#22c55e', '#eab308', '#3b82f6']; // R G Y B
 export const TEAM_COLOR_NAMES = ['Red', 'Green', 'Yellow', 'Blue'];
 
-// 5x5 grid: define all 12 possible bingo lines
-// Each line is an array of positions (0-24, row-major)
-export function getBingoLines() {
-  const lines = [];
-  // 5 rows
-  for (let r = 0; r < 5; r++) {
-    lines.push({
-      type: 'row',
-      index: r,
-      positions: [r*5, r*5+1, r*5+2, r*5+3, r*5+4],
-      configKey: `row${r+1}_value`,
-    });
+export const MIN_BOARD_SIZE = 3;
+export const MAX_BOARD_SIZE = 10;
+export const DEFAULT_BOARD_SIZE = 5;
+export const BOARD_SIZES = Array.from(
+  { length: MAX_BOARD_SIZE - MIN_BOARD_SIZE + 1 },
+  (_, i) => MIN_BOARD_SIZE + i,
+);
+
+export function getBoardSize(config) {
+  return Number(config?.board_size) || DEFAULT_BOARD_SIZE;
+}
+
+// Diagonals count unless the event has explicitly turned them off
+export function diagonalsOn(config) {
+  return config?.diagonals_enabled !== false;
+}
+
+// All bingo lines for a size×size board: every row, every column and,
+// when enabled, the two full-length diagonals.
+// Each line is an array of positions (0 to size²-1, row-major).
+export function getBingoLines(size = DEFAULT_BOARD_SIZE, diagonals = true) {
+  const idx = Array.from({ length: size }, (_, i) => i);
+  const lines = [
+    ...idx.map(r => ({
+      type: 'row', index: r, configKey: `row${r + 1}_value`,
+      positions: idx.map(c => r * size + c),
+    })),
+    ...idx.map(c => ({
+      type: 'col', index: c, configKey: `col${c + 1}_value`,
+      positions: idx.map(r => r * size + c),
+    })),
+  ];
+  if (diagonals) {
+    lines.push(
+      // TL→BR
+      { type: 'diag', index: 0, configKey: 'diag1_value', positions: idx.map(i => i * (size + 1)) },
+      // TR→BL
+      { type: 'diag', index: 1, configKey: 'diag2_value', positions: idx.map(i => (i + 1) * (size - 1)) },
+    );
   }
-  // 5 cols
-  for (let c = 0; c < 5; c++) {
-    lines.push({
-      type: 'col',
-      index: c,
-      positions: [c, c+5, c+10, c+15, c+20],
-      configKey: `col${c+1}_value`,
-    });
-  }
-  // diag TL→BR
-  lines.push({
-    type: 'diag',
-    index: 0,
-    positions: [0, 6, 12, 18, 24],
-    configKey: 'diag1_value',
-  });
-  // diag TR→BL
-  lines.push({
-    type: 'diag',
-    index: 1,
-    positions: [4, 8, 12, 16, 20],
-    configKey: 'diag2_value',
-  });
   return lines;
+}
+
+// Line-value fields that apply to this event: [{ key: 'row1_value', label: 'Row 1' }, ...]
+export function getLineKeys(config) {
+  return getBingoLines(getBoardSize(config), diagonalsOn(config))
+    .map(line => ({ key: line.configKey, label: getLineName(line) }));
+}
+
+// ============================================================
+// BOARD SETUP HELPERS
+// ============================================================
+
+// Middle tile. Even boards have no true centre, so this is the lower-right
+// of the middle four; the runner can move it in the Board Builder.
+export function centerPosition(size) {
+  const mid = Math.floor(size / 2);
+  return mid * size + mid;
+}
+
+const blankSquare = (position) => ({
+  position,
+  label: `Square ${position + 1}`,
+  description: '',
+  point_value: 1,
+  is_free_space: false,
+});
+
+export function buildDefaultSquares(size, hasFreeSpace) {
+  const center = centerPosition(size);
+  return Array.from({ length: size * size }, (_, i) =>
+    i === center && hasFreeSpace
+      ? { ...blankSquare(i), label: 'FREE', is_free_space: true }
+      : blankSquare(i));
+}
+
+const isPlaceholderLabel = (label) => /^Square \d+$/.test(label ?? '');
+
+// Tiles a runner has filled in (used to warn before a smaller board drops them)
+export function isCustomSquare(sq) {
+  return !sq.is_free_space
+    && (!isPlaceholderLabel(sq.label) || !!sq.description || Number(sq.point_value) !== 1);
+}
+
+// Tiles that fall outside the board at the new size
+export function squaresOutside(squares, oldSize, newSize) {
+  return squares.filter(s =>
+    Math.floor(s.position / oldSize) >= newSize || s.position % oldSize >= newSize);
+}
+
+/**
+ * Move a board to a new size. Tiles keep their row and column; tiles outside a
+ * smaller board are dropped and new cells get placeholders. A centred free space
+ * stays centred (it swaps places with whatever is there); one the runner put
+ * elsewhere stays put unless it no longer fits.
+ */
+export function resizeSquares(squares, oldSize, newSize, hasFreeSpace) {
+  if (oldSize === newSize) return squares;
+  const outside = new Set(squaresOutside(squares, oldSize, newSize));
+  const byPos = {};
+  for (const sq of squares) {
+    if (outside.has(sq)) continue;
+    const position = Math.floor(sq.position / oldSize) * newSize + (sq.position % oldSize);
+    byPos[position] = { ...sq, position };
+  }
+  const next = Array.from({ length: newSize * newSize }, (_, i) => byPos[i] ?? blankSquare(i));
+
+  const oldFree = squares.find(s => s.is_free_space);
+  if (hasFreeSpace && oldFree) {
+    const target = centerPosition(newSize);
+    const freeIdx = next.findIndex(s => s.is_free_space);
+    if (freeIdx < 0) {
+      next[target] = { ...next[target], label: 'FREE', description: '', is_free_space: true };
+    } else if (oldFree.position === centerPosition(oldSize) && freeIdx !== target) {
+      const free = next[freeIdx];
+      next[freeIdx] = { ...next[target], position: freeIdx };
+      next[target] = { ...free, position: target };
+    }
+  }
+  return next.map(s => (isPlaceholderLabel(s.label) ? { ...s, label: `Square ${s.position + 1}` } : s));
 }
 
 // ============================================================
@@ -96,6 +179,7 @@ function resolveLineTiebreaker(lines, lineValues, squarePointValues) {
  * @param {object} currentScores - { [player_id]: { square_score, bingo_score, bingo_count } }
  * @param {object} currentTeamScores - { [team_id]: { square_score, bingo_score, bingo_count } }
  * @param {object} currentIndividualTotals - { [player_id]: { [square_id]: total_count } }
+ * @param {array}  priorIndividualLines - individual bingo_lines_completed rows from earlier commits
  * @param {number} dayNumber
  * @returns {object} mutations to apply
  */
@@ -110,15 +194,23 @@ export function calculateCommitResults({
   currentScores,
   currentTeamScores,
   currentIndividualTotals,
+  priorIndividualLines = [],
   dayNumber,
 }) {
   const isTeam = config.event_type === 'team';
-  const freeSpace = config.free_space_enabled;
-  const bingoLines = getBingoLines();
+  const boardSize = getBoardSize(config);
+  const bingoLines = getBingoLines(boardSize, diagonalsOn(config));
   const lineValues = {};
   for (const line of bingoLines) {
     lineValues[line.configKey] = Number(config[line.configKey] ?? 0);
   }
+
+  // A line of only free squares would complete forever, so it never counts
+  const lineIsReady = (line, avail) => {
+    const lineSquares = line.positions.map(pos => squareByPosition[pos]);
+    return lineSquares.every(sq => sq && (sq.is_free_space || (avail[sq.id] ?? 0) >= 1))
+      && lineSquares.some(sq => !sq.is_free_space);
+  };
 
   // Map square id → position and point_value
   const squareById = {};
@@ -196,13 +288,7 @@ export function calculateCommitResults({
     }
   }
 
-  // ── Step 3: Free space — always available ──
-  const freeSquare = freeSpace ? squares.find(s => s.is_free_space) : null;
-
-  function getEffectiveCount(avail, sqId, isFree) {
-    if (isFree) return Infinity;
-    return avail[sqId] ?? 0;
-  }
+  // ── Step 3: Free space — always available (see lineIsReady) ──
 
   // ── Step 4: Detect and resolve TEAM bingos ──
   const teamBingosEarned = []; // { team_id, line, squaresUsed: [{square_id, player_id}] }
@@ -216,15 +302,7 @@ export function calculateCommitResults({
       while (keepGoing) {
         keepGoing = false;
         // Find all lines that are currently completable
-        const completableLines = [];
-        for (const line of bingoLines) {
-          const canComplete = line.positions.every(pos => {
-            const sq = squareByPosition[pos];
-            if (!sq) return false;
-            return getEffectiveCount(avail, sq.id, sq.is_free_space) >= 1;
-          });
-          if (canComplete) completableLines.push(line);
-        }
+        const completableLines = bingoLines.filter(line => lineIsReady(line, avail));
 
         if (completableLines.length === 0) break;
 
@@ -265,35 +343,45 @@ export function calculateCommitResults({
   // ── Step 5: Detect INDIVIDUAL bingos ──
   // For solo events, player IS the team — process per player
   // For team events, individual bingo uses the player's own total count (not cashed in by team bingo)
-  const individualBingosEarned = []; // { player_id, line, lineVal }
+  const individualBingosEarned = []; // { player_id, line, squaresUsed, lineVal }
   const playerDailyBingoScore = {}; // [player_id]
 
   const processIndividualBingos = isTeam
     ? players
     : players; // both modes
 
+  // Rows written before squares_used was recorded for individual bingos fall back
+  // to the line's current tiles. Diagonals are included even if now turned off.
+  const everyLine = getBingoLines(boardSize, true);
+  const squaresSpentOn = (row) => {
+    if (row.squares_used) return row.squares_used.map(u => u.square_id);
+    const line = everyLine.find(l => l.type === row.line_type && l.index === row.line_index);
+    return (line?.positions ?? [])
+      .map(pos => squareByPosition[pos])
+      .filter(sq => sq && !sq.is_free_space)
+      .map(sq => sq.id);
+  };
+
   for (const player of processIndividualBingos) {
     const totalPool = playerIndividualTotal[player.id];
-    // Individual bingo uses total_count (all-time), not affected by team cash-ins
-    // We track how many individual bingos have already been awarded by using
-    // a working copy of available individual completions
+    // Individual bingo uses total_count (all-time), not affected by team cash-ins.
+    // Squares already spent on this player's earlier individual bingos are taken
+    // out first, so each bingo is paid once rather than again on every commit.
     const indivAvail = {};
     for (const [sqId, cnt] of Object.entries(totalPool)) {
       indivAvail[sqId] = cnt;
+    }
+    for (const prior of priorIndividualLines) {
+      if (prior.player_id !== player.id) continue;
+      for (const sqId of squaresSpentOn(prior)) {
+        indivAvail[sqId] = Math.max(0, (indivAvail[sqId] ?? 0) - 1);
+      }
     }
 
     let keepGoing = true;
     while (keepGoing) {
       keepGoing = false;
-      const completableLines = [];
-      for (const line of bingoLines) {
-        const canComplete = line.positions.every(pos => {
-          const sq = squareByPosition[pos];
-          if (!sq) return false;
-          return getEffectiveCount(indivAvail, sq.id, sq.is_free_space) >= 1;
-        });
-        if (canComplete) completableLines.push(line);
-      }
+      const completableLines = bingoLines.filter(line => lineIsReady(line, indivAvail));
 
       if (completableLines.length === 0) break;
 
@@ -302,14 +390,16 @@ export function calculateCommitResults({
         : resolveLineTiebreaker(completableLines, lineValues, squarePointValues);
 
       // Cash in from individual pool
+      const squaresUsed = [];
       for (const pos of winningLine.positions) {
         const sq = squareByPosition[pos];
         if (!sq || sq.is_free_space) continue;
         indivAvail[sq.id] = (indivAvail[sq.id] ?? 0) - 1;
+        squaresUsed.push({ square_id: sq.id, player_id: player.id });
       }
 
       const lineVal = lineValues[winningLine.configKey] ?? 0;
-      individualBingosEarned.push({ player_id: player.id, line: winningLine, lineVal });
+      individualBingosEarned.push({ player_id: player.id, line: winningLine, squaresUsed, lineVal });
       playerDailyBingoScore[player.id] = (playerDailyBingoScore[player.id] ?? 0) + lineVal;
       keepGoing = true;
     }
@@ -375,44 +465,57 @@ export function calculateCommitResults({
 // DATABASE HELPERS
 // ============================================================
 
+// The API returns at most 1,000 rows per request. A 10×10 board passes that with
+// about a dozen active players, so per-square tables are read in pages.
+// `buildQuery` must return a fresh query each call.
+export async function fetchAllRows(buildQuery) {
+  const PAGE = 1000;
+  const rows = [];
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await buildQuery().order('id').range(from, from + PAGE - 1);
+    if (error) throw error;
+    rows.push(...(data ?? []));
+    if (!data || data.length < PAGE) return rows;
+  }
+}
+
 export async function fetchBingoEventData(eventId) {
   const [
     { data: config },
     { data: squares },
     { data: players },
     { data: teams },
-    { data: completions },
-    { data: teamCompletions },
+    completions,
+    teamCompletions,
     { data: scores },
     { data: teamScores },
-    { data: linesCompleted },
+    linesCompleted,
     { data: commits },
-    { data: dailyScores },
+    dailyScores,
   ] = await Promise.all([
     supabase.from('bingo_config').select('*').eq('event_id', eventId).single(),
     supabase.from('bingo_squares').select('*').eq('event_id', eventId).order('position'),
     supabase.from('bingo_players').select('*').eq('event_id', eventId).order('sort_order'),
     supabase.from('bingo_teams').select('*').eq('event_id', eventId).order('sort_order'),
-    supabase.from('bingo_square_completions').select('*').eq('event_id', eventId),
-    supabase.from('bingo_team_square_completions').select('*').eq('event_id', eventId),
+    fetchAllRows(() => supabase.from('bingo_square_completions').select('*').eq('event_id', eventId)),
+    fetchAllRows(() => supabase.from('bingo_team_square_completions').select('*').eq('event_id', eventId)),
     supabase.from('bingo_scores').select('*').eq('event_id', eventId),
     supabase.from('bingo_scores').select('*').eq('event_id', eventId).not('team_id', 'is', null),
-    supabase.from('bingo_lines_completed').select('*').eq('event_id', eventId).order('created_at'),
+    fetchAllRows(() => supabase.from('bingo_lines_completed').select('*').eq('event_id', eventId).order('created_at')),
     supabase.from('bingo_commits').select('*').eq('event_id', eventId).order('day_number'),
-    supabase.from('bingo_daily_scores').select('*').eq('event_id', eventId),
+    fetchAllRows(() => supabase.from('bingo_daily_scores').select('*').eq('event_id', eventId)),
   ]);
 
   return { config, squares, players, teams, completions, teamCompletions, scores, teamScores, linesCompleted, commits, dailyScores };
 }
 
 export async function fetchUncommittedEntries(eventId, dayNumber) {
-  const { data } = await supabase
+  return fetchAllRows(() => supabase
     .from('bingo_score_entries')
     .select('*')
     .eq('event_id', eventId)
     .eq('day_number', dayNumber)
-    .eq('committed', false);
-  return data ?? [];
+    .eq('committed', false));
 }
 
 export async function getNextDayNumber(eventId) {
@@ -492,7 +595,7 @@ export async function commitBingoDay(eventId, dayNumber, userId) {
   // 1. Load all needed data
   const {
     config, squares, players, teams,
-    completions, teamCompletions, scores, teamScores,
+    completions, teamCompletions, scores, teamScores, linesCompleted, dailyScores,
   } = await fetchBingoEventData(eventId);
 
   if (!config) throw new Error('Bingo config not found');
@@ -532,8 +635,8 @@ export async function commitBingoDay(eventId, dayNumber, userId) {
     teamCompletions: teamCompletions ?? [],
     scores: scores ?? [],
     teamScores: teamScores ?? [],
-    linesCompleted: (await supabase.from('bingo_lines_completed').select('*').eq('event_id', eventId)).data ?? [],
-    dailyScores: (await supabase.from('bingo_daily_scores').select('*').eq('event_id', eventId)).data ?? [],
+    linesCompleted,
+    dailyScores,
   };
 
   // 4. Calculate results
@@ -548,6 +651,7 @@ export async function commitBingoDay(eventId, dayNumber, userId) {
     currentScores,
     currentTeamScores,
     currentIndividualTotals,
+    priorIndividualLines: linesCompleted.filter(l => l.is_individual),
     dayNumber,
   });
 
@@ -573,7 +677,12 @@ export async function commitBingoDay(eventId, dayNumber, userId) {
 
   // 6. Mark entries as committed
   const entryIds = entries.map(e => e.id);
-  await supabase.from('bingo_score_entries').update({ committed: true }).in('id', entryIds);
+  // (in batches: ids travel in the URL, which has a length limit)
+  for (let i = 0; i < entryIds.length; i += 100) {
+    const { error: markError } = await supabase.from('bingo_score_entries')
+      .update({ committed: true }).in('id', entryIds.slice(i, i + 100));
+    if (markError) throw markError;
+  }
 
   // 7. Upsert player square completions
   const completionUpserts = [];
@@ -670,7 +779,7 @@ export async function commitBingoDay(eventId, dayNumber, userId) {
       line_value: b.lineVal,
       day_number: dayNumber,
       commit_id: commitId,
-      squares_used: null,
+      squares_used: b.squaresUsed,
     });
   }
   if (lineInserts.length > 0) {

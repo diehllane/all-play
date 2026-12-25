@@ -1,20 +1,6 @@
 // src/lib/bingoExport.js
 import * as XLSX from 'xlsx';
-
-const LINE_KEYS = [
-  { key: 'row1_value', label: 'Row 1' },
-  { key: 'row2_value', label: 'Row 2' },
-  { key: 'row3_value', label: 'Row 3' },
-  { key: 'row4_value', label: 'Row 4' },
-  { key: 'row5_value', label: 'Row 5' },
-  { key: 'col1_value', label: 'Column 1' },
-  { key: 'col2_value', label: 'Column 2' },
-  { key: 'col3_value', label: 'Column 3' },
-  { key: 'col4_value', label: 'Column 4' },
-  { key: 'col5_value', label: 'Column 5' },
-  { key: 'diag1_value', label: 'Diagonal ↘' },
-  { key: 'diag2_value', label: 'Diagonal ↙' },
-];
+import { getBoardSize, getLineKeys, diagonalsOn } from './bingo';
 
 /**
  * Export a bingo event to XLSX with 5 sheets:
@@ -137,13 +123,15 @@ export function exportBingoXLSX(event, config, players, teams, squares, scoreEnt
   // ── Sheet 5: Board Config ─────────────────────────────────
   const configRows = [
     { Key: 'Event Type',     Value: isTeam ? 'Team Bingo' : 'Solo Bingo' },
+    { Key: 'Board Size',     Value: `${getBoardSize(config)}×${getBoardSize(config)}` },
+    { Key: 'Diagonals',      Value: diagonalsOn(config) ? 'Count as bingos' : 'Off' },
     { Key: 'Free Space',     Value: config.free_space_enabled ? 'Enabled' : 'Disabled' },
     { Key: 'Score Divisor',  Value: config.score_divisor ?? 1 },
     { Key: 'Score Operation',Value: config.score_operation ?? 'divide' },
     { Key: 'Rounding Mode',  Value: config.score_rounding_mode ?? 'ceil' },
     { Key: '', Value: '' },
     { Key: '— Line Values —', Value: '' },
-    ...LINE_KEYS.map(({ key, label }) => ({ Key: label, Value: config[key] ?? 0 })),
+    ...getLineKeys(config).map(({ key, label }) => ({ Key: label, Value: config[key] ?? 0 })),
     { Key: '', Value: '' },
     { Key: '— Squares —', Value: '' },
     ...(squares ?? []).map(s => ({
