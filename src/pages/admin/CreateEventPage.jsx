@@ -9,6 +9,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import { upsertHSConfig } from '../../lib/highscore';
 import { seedSlotsEvent } from '../../lib/slots';
 import { setEventWebhook } from '../../lib/webhooks';
+import { BOARD_SIZES, DEFAULT_BOARD_SIZE, buildDefaultSquares, getBingoLines } from '../../lib/bingo';
 
 const ACC = '#c62828';
 
@@ -40,14 +41,14 @@ const EVENT_TYPES = [
     id: 'bingo_solo',
     icon: '🎯',
     label: 'Solo Bingo',
-    description: '5×5 bingo board. Individual players complete squares and earn bingo line bonuses.',
+    description: '3×3 to 10×10 bingo board. Individual players complete squares and earn bingo line bonuses.',
     comingSoon: false,
   },
   {
     id: 'bingo_team',
     icon: '🤝',
     label: 'Team Bingo',
-    description: '5×5 bingo board. Teams collaborate to complete rows, columns, and diagonals together.',
+    description: '3×3 to 10×10 bingo board. Teams collaborate to complete rows, columns, and optional diagonals together.',
     comingSoon: false,
   },
   {
@@ -108,16 +109,6 @@ function TypePicker({ onSelect }) {
 
 // ── Bingo Wizard ──────────────────────────────────────────────
 
-function buildDefaultSquares(hasFreeSpace) {
-  return Array.from({ length: 25 }, (_, i) => ({
-    position: i,
-    label: i === 12 && hasFreeSpace ? 'FREE' : `Square ${i + 1}`,
-    description: '',
-    point_value: 1,
-    is_free_space: i === 12 && hasFreeSpace,
-  }));
-}
-
 function BingoWizard({ eventType }) {
   const navigate = useNavigate();
   const { profile } = useAuth();
@@ -141,11 +132,10 @@ function BingoWizard({ eventType }) {
   const [scoreOperation, setScoreOperation] = useState('divide');
   const [scoreRoundingMode, setScoreRoundingMode] = useState('ceil');
 
-  const [lineValues, setLineValues] = useState({
-    row1_value: 0, row2_value: 0, row3_value: 0, row4_value: 0, row5_value: 0,
-    col1_value: 0, col2_value: 0, col3_value: 0, col4_value: 0, col5_value: 0,
-    diag1_value: 0, diag2_value: 0,
-  });
+  const [boardSize, setBoardSize] = useState(DEFAULT_BOARD_SIZE);
+  const [diagonalsEnabled, setDiagonalsEnabled] = useState(true);
+  const [lineValues, setLineValues] = useState({});
+  const lineNumbers = Array.from({ length: boardSize }, (_, i) => i + 1);
 
   const setLineVal = (key, val) => setLineValues(prev => ({ ...prev, [key]: Number(val) }));
 
@@ -174,6 +164,8 @@ function BingoWizard({ eventType }) {
       const { error: cfgErr } = await supabase.from('bingo_config').insert({
         event_id: event.id,
         event_type: isTeam ? 'team' : 'solo',
+        board_size: boardSize,
+        diagonals_enabled: diagonalsEnabled,
         free_space_enabled: freeSpaceEnabled,
         score_divisor: scoreDivisor,
         score_operation: scoreOperation,
@@ -184,11 +176,11 @@ function BingoWizard({ eventType }) {
         game_subtitle: gameSubtitle || null,
         start_date: startDate || null,
         end_date: endDate || null,
-        ...lineValues,
+        ...Object.fromEntries(getBingoLines(boardSize, diagonalsEnabled).map(l => [l.configKey, lineValues[l.configKey] ?? 0])),
       });
       if (cfgErr) throw cfgErr;
 
-      const squares = buildDefaultSquares(freeSpaceEnabled).map(sq => ({
+      const squares = buildDefaultSquares(boardSize, freeSpaceEnabled).map(sq => ({
         ...sq,
         event_id: event.id,
       }));
@@ -242,9 +234,19 @@ function BingoWizard({ eventType }) {
               <input type="date" value={endDate} onChange={e => setEndDate(e.target.value)} style={s.input} />
             </div>
           </div>
+          <label style={s.label}>Board Size</label>
+          <select value={boardSize} onChange={e => setBoardSize(Number(e.target.value))} style={s.input}>
+            {BOARD_SIZES.map(n => (
+              <option key={n} value={n} style={{ background: '#1a1a1a', color: '#fff' }}>{n}×{n} ({n * n} tiles)</option>
+            ))}
+          </select>
+          <label style={s.checkLabel}>
+            <input type="checkbox" checked={diagonalsEnabled} onChange={e => setDiagonalsEnabled(e.target.checked)} />
+            Diagonals count as bingos
+          </label>
           <label style={s.checkLabel}>
             <input type="checkbox" checked={freeSpaceEnabled} onChange={e => setFreeSpaceEnabled(e.target.checked)} />
-            Free Space in center (position 13)
+            Free Space in center{boardSize % 2 === 0 ? ' (even boards have no exact center; you can move it in the board editor)' : ''}
           </label>
           <label style={s.label}>Overall Discord Webhook (optional)</label>
           <input value={discordWebhook} onChange={e => setDiscordWebhook(e.target.value)} style={s.input} placeholder="https://discord.com/api/webhooks/..." />
@@ -287,15 +289,15 @@ function BingoWizard({ eventType }) {
         <div style={s.card}>
           <h2 style={s.cardTitle}>Bingo Line Values</h2>
           <p style={{ color: '#666', fontSize: 13, marginTop: 0 }}>
-            Bonus points awarded for completing each row, column, or diagonal. Set to 0 for no bonus.
+            Bonus points awarded for completing each {diagonalsEnabled ? 'row, column, or diagonal' : 'row or column'}. Set to 0 for no bonus.
           </p>
           <div style={s.twoCol}>
             <div>
               <div style={{ color: '#aaa', fontSize: 13, fontWeight: 600, marginBottom: 8 }}>Rows (top → bottom)</div>
-              {[1,2,3,4,5].map(i => (
+              {lineNumbers.map(i => (
                 <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
                   <label style={{ ...s.label, margin: 0, width: 50, flexShrink: 0 }}>Row {i}</label>
-                  <input type="number" min={0} value={lineValues[`row${i}_value`]}
+                  <input type="number" min={0} value={lineValues[`row${i}_value`] ?? 0}
                     onChange={e => setLineVal(`row${i}_value`, e.target.value)}
                     style={{ ...s.input, width: 100 }} />
                 </div>
@@ -303,33 +305,33 @@ function BingoWizard({ eventType }) {
             </div>
             <div>
               <div style={{ color: '#aaa', fontSize: 13, fontWeight: 600, marginBottom: 8 }}>Columns (left → right)</div>
-              {[1,2,3,4,5].map(i => (
+              {lineNumbers.map(i => (
                 <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
                   <label style={{ ...s.label, margin: 0, width: 50, flexShrink: 0 }}>Col {i}</label>
-                  <input type="number" min={0} value={lineValues[`col${i}_value`]}
+                  <input type="number" min={0} value={lineValues[`col${i}_value`] ?? 0}
                     onChange={e => setLineVal(`col${i}_value`, e.target.value)}
                     style={{ ...s.input, width: 100 }} />
                 </div>
               ))}
             </div>
           </div>
-          <div style={{ marginTop: 12 }}>
+          {diagonalsEnabled && <div style={{ marginTop: 12 }}>
             <div style={{ color: '#aaa', fontSize: 13, fontWeight: 600, marginBottom: 8 }}>Diagonals</div>
             <div style={{ display: 'flex', gap: 24 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <label style={{ ...s.label, margin: 0, width: 80, flexShrink: 0 }}>Diag ↘</label>
-                <input type="number" min={0} value={lineValues.diag1_value}
+                <input type="number" min={0} value={lineValues.diag1_value ?? 0}
                   onChange={e => setLineVal('diag1_value', e.target.value)}
                   style={{ ...s.input, width: 100 }} />
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <label style={{ ...s.label, margin: 0, width: 80, flexShrink: 0 }}>Diag ↙</label>
-                <input type="number" min={0} value={lineValues.diag2_value}
+                <input type="number" min={0} value={lineValues.diag2_value ?? 0}
                   onChange={e => setLineVal('diag2_value', e.target.value)}
                   style={{ ...s.input, width: 100 }} />
               </div>
             </div>
-          </div>
+          </div>}
           <div style={s.navRow}>
             <button onClick={() => setWizStep(2)} style={s.backBtn}>← Back</button>
             <button onClick={handleCreate} disabled={creating} style={s.createBtn}>

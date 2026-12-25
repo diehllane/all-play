@@ -3,6 +3,7 @@ import { useParams, useNavigate, Link } from 'react-router-dom';
 import { supabase } from '../../lib/supabase';
 import { useEventPermissions } from '../../contexts/AuthContext';
 import { exportBingoXLSX } from '../../lib/bingoExport';
+import { getBoardSize, diagonalsOn, fetchAllRows } from '../../lib/bingo';
 
 export default function BingoEventDetailPage() {
   const { eventId } = useParams();
@@ -36,9 +37,9 @@ export default function BingoEventDetailPage() {
       { data: cms },
       { data: scs },
       { data: sqs },
-      { data: entries },
-      { data: lines },
-      { data: daily },
+      entries,
+      lines,
+      daily,
     ] = await Promise.all([
       supabase.from('events').select('*').eq('id', eventId).single(),
       supabase.from('bingo_config').select('*').eq('event_id', eventId).single(),
@@ -47,9 +48,9 @@ export default function BingoEventDetailPage() {
       supabase.from('bingo_commits').select('*').eq('event_id', eventId).order('day_number', { ascending: false }),
       supabase.from('bingo_scores').select('*').eq('event_id', eventId),
       supabase.from('bingo_squares').select('*').eq('event_id', eventId).order('position'),
-      supabase.from('bingo_score_entries').select('*').eq('event_id', eventId).order('day_number'),
-      supabase.from('bingo_lines_completed').select('*').eq('event_id', eventId).order('day_number'),
-      supabase.from('bingo_daily_scores').select('*').eq('event_id', eventId),
+      fetchAllRows(() => supabase.from('bingo_score_entries').select('*').eq('event_id', eventId).order('day_number')),
+      fetchAllRows(() => supabase.from('bingo_lines_completed').select('*').eq('event_id', eventId).order('day_number')),
+      fetchAllRows(() => supabase.from('bingo_daily_scores').select('*').eq('event_id', eventId)),
     ]);
     setEvent(ev);
     setConfig(cfg);
@@ -150,7 +151,8 @@ export default function BingoEventDetailPage() {
             { label: 'Event Type', value: isTeam ? 'Team Bingo' : 'Solo Bingo' },
             { label: 'Free Space', value: config.free_space_enabled ? 'Enabled' : 'Disabled' },
             { label: 'Score Divisor', value: `÷${config.score_divisor}` },
-            { label: 'Squares', value: squares.length },
+            { label: 'Board', value: `${getBoardSize(config)}×${getBoardSize(config)}` },
+            { label: 'Diagonals', value: diagonalsOn(config) ? 'On' : 'Off' },
             { label: 'Players', value: players.length },
             { label: 'Teams', value: isTeam ? teams.length : '—' },
             { label: 'Days Committed', value: commits.length },

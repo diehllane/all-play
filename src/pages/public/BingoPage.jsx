@@ -1,23 +1,15 @@
 import { useState, useEffect, useCallback } from 'react';
 import { useParams } from 'react-router-dom';
 import { supabase } from '../../lib/supabase';
-import { getBingoLines, getLineName, TEAM_COLORS } from '../../lib/bingo';
-
-// ── Helpers ────────────────────────────────────────────────
-function positionLabel(pos) {
-  const row = Math.floor(pos / 5);
-  const col = pos % 5;
-  return `R${row + 1}C${col + 1}`;
-}
-
-function getLinePositions(line) { return line.positions; }
+import { getLineName, getBoardSize, diagonalsOn, fetchAllRows } from '../../lib/bingo';
 
 // ── Sub-components ─────────────────────────────────────────
 
 function BingoCard({ config, squares, player, team, completions, teamCompletions, linesCompleted, allPlayers, scores, teamScores }) {
   const isTeam = config.event_type === 'team';
-  const freeSquare = config.free_space_enabled ? squares.find(s => s.is_free_space) : null;
-  const bingoLines = getBingoLines();
+  const size = getBoardSize(config);
+  const cells = Array.from({ length: size }, (_, i) => i);
+  const cellWidth = size <= 5 ? 90 : size <= 7 ? 82 : 74;
 
   // Completions for this card subject (team or player)
   const getAvailable = (squareId) => {
@@ -41,7 +33,6 @@ function BingoCard({ config, squares, player, team, completions, teamCompletions
   const subjectLines = linesCompleted.filter(l =>
     isTeam ? l.team_id === team?.id && !l.is_individual : l.player_id === player?.id
   );
-  const completedLineKeys = new Set(subjectLines.map(l => `${l.line_type}-${l.line_index}`));
 
   // Score display
   const score = isTeam
@@ -93,36 +84,38 @@ function BingoCard({ config, squares, player, team, completions, teamCompletions
       </div>
 
       <div style={{ padding: 20, display: 'flex', gap: 28, flexWrap: 'wrap' }}>
-        {/* 5×5 Grid */}
-        <div>
+        {/* Board grid (scrolls sideways when wider than the screen) */}
+        <div style={{ maxWidth: '100%', overflowX: 'auto' }}>
           {/* Column headers with values */}
-          <div style={{ display: 'grid', gridTemplateColumns: '20px repeat(5, 90px)', gap: 3, marginBottom: 3 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: `20px repeat(${size}, ${cellWidth}px)`, gap: 3, marginBottom: 3 }}>
             <div />
-            {[0,1,2,3,4].map(c => (
+            {cells.map(c => (
               <div key={c} style={{ textAlign: 'center', fontSize: 11, color: 'var(--text-dim)', fontWeight: 600 }}>
                 {config[`col${c+1}_value`] > 0 ? `${config[`col${c+1}_value`]}pts ↑` : ''}
               </div>
             ))}
           </div>
-          {[0,1,2,3,4].map(row => (
+          {cells.map(row => (
             <div key={row} style={{ display: 'flex', alignItems: 'center', gap: 3, marginBottom: 3 }}>
               {/* Row label */}
-              <div style={{ width: 20, fontSize: 11, color: 'var(--text-dim)', fontWeight: 600, textAlign: 'right' }}>
+              <div style={{ width: 20, flexShrink: 0, fontSize: 11, color: 'var(--text-dim)', fontWeight: 600, textAlign: 'right' }}>
                 {config[`row${row+1}_value`] > 0 ? `${config[`row${row+1}_value`]}` : ''}
               </div>
-              {[0,1,2,3,4].map(col => {
-                const pos = row * 5 + col;
+              {cells.map(col => {
+                const pos = row * size + col;
                 const sq = squares.find(s => s.position === pos);
-                if (!sq) return <div key={col} style={{ width: 90, height: 80 }} />;
+                if (!sq) return <div key={col} style={{ width: cellWidth, height: 80, flexShrink: 0 }} />;
                 const isFree = sq.is_free_space;
                 const available = isFree ? '∞' : getAvailable(sq.id);
                 const playerCounts = isTeam ? getPlayerCounts(sq.id) : [];
                 const hasCompletion = isFree || getAvailable(sq.id) > 0;
 
                 return (
-                  <div key={col} style={{
-                    width: 90,
+                  <div key={col} title={isFree ? 'Free space' : [sq.label, sq.description].filter(Boolean).join(' — ')} style={{
+                    width: cellWidth,
                     height: 80,
+                    flexShrink: 0,
+                    boxSizing: 'border-box',
                     borderRadius: 6,
                     border: `2px solid ${hasCompletion ? themeColor : 'var(--border)'}`,
                     background: isFree
@@ -134,7 +127,7 @@ function BingoCard({ config, squares, player, team, completions, teamCompletions
                     flexDirection: 'column',
                     alignItems: 'center',
                     justifyContent: 'center',
-                    padding: '4px 6px',
+                    padding: size <= 5 ? '4px 6px' : '20px 3px 3px', // keep labels clear of the count badge
                     position: 'relative',
                     cursor: 'default',
                   }}>
@@ -194,8 +187,8 @@ function BingoCard({ config, squares, player, team, completions, teamCompletions
           ))}
           {/* Diagonal labels */}
           <div style={{ display: 'flex', gap: 16, marginTop: 8, fontSize: 11, color: 'var(--text-dim)' }}>
-            {config.diag1_value > 0 && <span>↘ Diag: {config.diag1_value}pts</span>}
-            {config.diag2_value > 0 && <span>↙ Diag: {config.diag2_value}pts</span>}
+            {diagonalsOn(config) && config.diag1_value > 0 && <span>↘ Diag: {config.diag1_value}pts</span>}
+            {diagonalsOn(config) && config.diag2_value > 0 && <span>↙ Diag: {config.diag2_value}pts</span>}
           </div>
         </div>
 
@@ -281,10 +274,10 @@ export default function BingoPage() {
         { data: squares },
         { data: players },
         { data: teams },
-        { data: completionsRaw },
-        { data: teamCompletionsRaw },
+        completionsRaw,
+        teamCompletionsRaw,
         { data: scoresRaw },
-        { data: linesRaw },
+        linesRaw,
         { data: commits },
       ] = await Promise.all([
         supabase.from('events').select('*').eq('id', eventId).single(),
@@ -292,10 +285,10 @@ export default function BingoPage() {
         supabase.from('bingo_squares').select('*').eq('event_id', eventId).order('position'),
         supabase.from('bingo_players').select('*').eq('event_id', eventId).order('sort_order'),
         supabase.from('bingo_teams').select('*').eq('event_id', eventId).order('sort_order'),
-        supabase.from('bingo_square_completions').select('*').eq('event_id', eventId),
-        supabase.from('bingo_team_square_completions').select('*').eq('event_id', eventId),
+        fetchAllRows(() => supabase.from('bingo_square_completions').select('*').eq('event_id', eventId)),
+        fetchAllRows(() => supabase.from('bingo_team_square_completions').select('*').eq('event_id', eventId)),
         supabase.from('bingo_scores').select('*').eq('event_id', eventId),
-        supabase.from('bingo_lines_completed').select('*').eq('event_id', eventId).order('created_at'),
+        fetchAllRows(() => supabase.from('bingo_lines_completed').select('*').eq('event_id', eventId).order('created_at')),
         supabase.from('bingo_commits').select('*').eq('event_id', eventId).order('day_number', { ascending: false }).limit(1),
       ]);
 

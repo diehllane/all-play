@@ -1,7 +1,10 @@
 import { useState, useEffect } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { supabase } from '../../lib/supabase';
-import { TEAM_COLORS } from '../../lib/bingo';
+import {
+  TEAM_COLORS, BOARD_SIZES, getBoardSize, diagonalsOn, getLineKeys,
+  buildDefaultSquares, resizeSquares, squaresOutside, isCustomSquare,
+} from '../../lib/bingo';
 import { useAuth } from '../../contexts/AuthContext';
 import { logAudit } from '../../lib/audit';
 import { getEventWebhooks, setEventWebhook } from '../../lib/webhooks';
@@ -105,39 +108,29 @@ function CsvImporter({ onImport, sampleHeaders, sampleRow, label, themeColor }) 
   );
 }
 
-// ── Line value key definitions ────────────────────────────
-const LINE_KEYS = [
-  { key: 'row1_value', label: 'Row 1' },
-  { key: 'row2_value', label: 'Row 2' },
-  { key: 'row3_value', label: 'Row 3' },
-  { key: 'row4_value', label: 'Row 4' },
-  { key: 'row5_value', label: 'Row 5' },
-  { key: 'col1_value', label: 'Column 1' },
-  { key: 'col2_value', label: 'Column 2' },
-  { key: 'col3_value', label: 'Column 3' },
-  { key: 'col4_value', label: 'Column 4' },
-  { key: 'col5_value', label: 'Column 5' },
-  { key: 'diag1_value', label: 'Diagonal ↘' },
-  { key: 'diag2_value', label: 'Diagonal ↙' },
-];
-
-// ── Default 25 squares ────────────────────────────────────
-function defaultSquares(hasFreeSpace) {
-  return Array.from({ length: 25 }, (_, i) => ({
-    position: i,
-    label: i === 12 && hasFreeSpace ? 'FREE' : `Square ${i + 1}`,
-    description: '',
-    point_value: 1,
-    is_free_space: i === 12 && hasFreeSpace,
-  }));
-}
-
 // ── Board Builder ─────────────────────────────────────────
-function BoardBuilder({ squares, setSquares, config, setConfig, onSaveSquares, saving, onImportSquares, onExportSquares, onImportLineValues, onExportLineValues, themeColor, eventId }) {
+function BoardBuilder({ squares, setSquares, config, setConfig, onSaveSquares, saving, onImportSquares, onExportSquares, onImportLineValues, onExportLineValues, themeColor, sizeLocked }) {
   const [dragging, setDragging] = useState(null);
   const [over, setOver] = useState(null);
   const [editingIdx, setEditingIdx] = useState(null);
   const tc = themeColor || '#c62828';
+  const size = getBoardSize(config);
+  const showDiagonals = diagonalsOn(config);
+  const cells = Array.from({ length: size }, (_, i) => i);
+  const gridColumns = `32px repeat(${size}, minmax(0, 1fr))`;
+  // Tiles on big boards are too narrow to type in, so editing moves to a panel
+  const editInPanel = size > 6;
+  const editingSquare = editingIdx === null ? null : squares.find(s => s.position === editingIdx);
+
+  const changeSize = (newSize) => {
+    const lost = squaresOutside(squares, size, newSize).filter(isCustomSquare);
+    if (lost.length > 0 && !window.confirm(
+      `Shrinking to ${newSize}×${newSize} removes ${lost.length} tile${lost.length > 1 ? 's' : ''} you've set up (${lost.slice(0, 5).map(s => s.label).join(', ')}${lost.length > 5 ? ', …' : ''}). Nothing is saved until you click Save Board. Continue?`
+    )) return;
+    setSquares(resizeSquares(squares, size, newSize, config.free_space_enabled));
+    setConfig(p => ({ ...p, board_size: newSize }));
+    setEditingIdx(null);
+  };
 
   const handleDrop = (pos) => {
     if (dragging === null || dragging === pos) { setDragging(null); setOver(null); return; }
@@ -156,10 +149,63 @@ function BoardBuilder({ squares, setSquares, config, setConfig, onSaveSquares, s
   const updateSquare = (position, field, value) =>
     setSquares(prev => prev.map(s => s.position === position ? { ...s, [field]: value } : s));
 
+  const tileEditor = (sq, inPanel = false) => (
+    <div onClick={e => e.stopPropagation()} style={{ marginTop: inPanel ? 0 : 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
+      <input value={sq.label} onChange={e => updateSquare(sq.position, 'label', e.target.value)}
+        placeholder="Label"
+        style={{ background: '#1a1a1a', border: '1px solid #444', color: '#fff', borderRadius: 4, padding: '4px 8px', fontSize: 12, width: '100%' }} />
+      {!sq.is_free_space && (
+        <input type="number" value={sq.point_value} onChange={e => updateSquare(sq.position, 'point_value', Number(e.target.value))}
+          placeholder="Points"
+          style={{ background: '#1a1a1a', border: '1px solid #444', color: '#fff', borderRadius: 4, padding: '4px 8px', fontSize: 12, width: '100%' }} />
+      )}
+      <textarea value={sq.description ?? ''} onChange={e => updateSquare(sq.position, 'description', e.target.value)}
+        placeholder="Description (optional)" rows={2}
+        style={{ background: '#1a1a1a', border: '1px solid #444', color: '#fff', borderRadius: 4, padding: '4px 8px', fontSize: 11, width: '100%', resize: 'vertical' }} />
+      {config.free_space_enabled && (
+        <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 11, color: 'var(--text-dim)', cursor: 'pointer' }}>
+          <input type="checkbox" checked={sq.is_free_space} onChange={e => {
+            if (e.target.checked) {
+              setSquares(prev => prev.map(s => ({
+                ...s,
+                is_free_space: s.position === sq.position,
+                label: s.position === sq.position ? 'FREE' : s.is_free_space ? `Square ${s.position + 1}` : s.label,
+              })));
+            } else {
+              updateSquare(sq.position, 'is_free_space', false);
+            }
+          }} />
+          Free Space
+        </label>
+      )}
+    </div>
+  );
+
   const setLineValue = (key, val) => setConfig(p => ({ ...p, [key]: val }));
 
   return (
     <div>
+      {/* ── Board setup ── */}
+      <div style={{ marginBottom: 20, padding: '14px 16px', border: '1px solid var(--border)', borderRadius: 8, display: 'flex', gap: 28, alignItems: 'center', flexWrap: 'wrap' }}>
+        <label style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 14, color: 'var(--text)' }}>
+          Board Size
+          <select value={size} disabled={sizeLocked} onChange={e => changeSize(Number(e.target.value))}
+            style={{ background: '#1a1a1a', border: '1px solid #444', color: '#fff', borderRadius: 6, padding: '7px 10px', fontSize: 14, opacity: sizeLocked ? 0.5 : 1 }}>
+            {BOARD_SIZES.map(n => <option key={n} value={n} style={{ background: '#1a1a1a', color: '#fff' }}>{n}×{n} ({n * n} tiles)</option>)}
+          </select>
+        </label>
+        <label style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer', fontSize: 14, color: 'var(--text)' }}>
+          <input type="checkbox" checked={showDiagonals} onChange={e => setConfig(p => ({ ...p, diagonals_enabled: e.target.checked }))} />
+          Diagonals count as bingos
+        </label>
+        <div style={{ flexBasis: '100%', fontSize: 12, color: 'var(--text-dim)' }}>
+          {sizeLocked
+            ? 'Board size is locked because this event has score entries. Changing diagonals affects future commits only; bingos already earned stay.'
+            : 'Tiles keep their row and column when you resize. Board size locks once scores are entered.'}
+          {' '}Click Save Board to apply.
+        </div>
+      </div>
+
       {/* ── Tiles section ── */}
       <div style={{ marginBottom: 16, display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
         <span style={{ fontSize: 13, color: 'var(--text-dim)' }}>Drag tiles to rearrange. Click a tile to edit.</span>
@@ -182,10 +228,12 @@ function BoardBuilder({ squares, setSquares, config, setConfig, onSaveSquares, s
         </div>
       </div>
 
+      <div style={{ overflowX: 'auto' }}>
+      <div style={{ minWidth: size * 84 + 32 }}>
       {/* Column headers */}
-      <div style={{ display: 'grid', gridTemplateColumns: '24px repeat(5, 1fr)', gap: 4, marginBottom: 4 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: gridColumns, gap: 4, marginBottom: 4 }}>
         <div />
-        {[0,1,2,3,4].map(c => (
+        {cells.map(c => (
           <div key={c} style={{ textAlign: 'center' }}>
             <div style={{ fontSize: 11, color: 'var(--text-dim)', fontWeight: 600 }}>Col {c+1}</div>
             <div style={{ fontSize: 10, color: tc }}>{(config[`col${c+1}_value`] ?? 0) > 0 ? `${config[`col${c+1}_value`]}pts` : ''}</div>
@@ -193,14 +241,14 @@ function BoardBuilder({ squares, setSquares, config, setConfig, onSaveSquares, s
         ))}
       </div>
 
-      {[0,1,2,3,4].map(row => (
-        <div key={row} style={{ display: 'grid', gridTemplateColumns: '24px repeat(5, 1fr)', gap: 4, marginBottom: 4 }}>
+      {cells.map(row => (
+        <div key={row} style={{ display: 'grid', gridTemplateColumns: gridColumns, gap: 4, marginBottom: 4 }}>
           <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'flex-end', paddingRight: 4 }}>
             <div style={{ fontSize: 11, color: 'var(--text-dim)', fontWeight: 600 }}>R{row+1}</div>
             <div style={{ fontSize: 10, color: tc }}>{(config[`row${row+1}_value`] ?? 0) > 0 ? `${config[`row${row+1}_value`]}pts` : ''}</div>
           </div>
-          {[0,1,2,3,4].map(col => {
-            const pos = row * 5 + col;
+          {cells.map(col => {
+            const pos = row * size + col;
             const sq = squares.find(s => s.position === pos);
             if (!sq) return <div key={col} />;
             const isEditing = editingIdx === pos;
@@ -222,49 +270,34 @@ function BoardBuilder({ squares, setSquares, config, setConfig, onSaveSquares, s
                 {sq.is_free_space && (
                   <div style={{ position: 'absolute', top: 4, right: 4, background: tc, color: 'var(--text)', fontSize: 9, fontWeight: 700, borderRadius: 3, padding: '1px 4px' }}>FREE</div>
                 )}
-                <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--text)', lineHeight: 1.3, marginBottom: 4 }}>{sq.label || '(empty)'}</div>
+                <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--text)', lineHeight: 1.3, marginBottom: 4, overflowWrap: 'anywhere' }}>{sq.label || '(empty)'}</div>
                 {!sq.is_free_space && <div style={{ fontSize: 11, color: tc, fontWeight: 700 }}>{sq.point_value}pts</div>}
 
-                {isEditing && (
-                  <div onClick={e => e.stopPropagation()} style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    <input value={sq.label} onChange={e => updateSquare(pos, 'label', e.target.value)}
-                      placeholder="Label"
-                      style={{ background: '#1a1a1a', border: '1px solid #444', color: '#fff', borderRadius: 4, padding: '4px 8px', fontSize: 12, width: '100%' }} />
-                    {!sq.is_free_space && (
-                      <input type="number" value={sq.point_value} onChange={e => updateSquare(pos, 'point_value', Number(e.target.value))}
-                        placeholder="Points"
-                        style={{ background: '#1a1a1a', border: '1px solid #444', color: '#fff', borderRadius: 4, padding: '4px 8px', fontSize: 12, width: '100%' }} />
-                    )}
-                    <textarea value={sq.description ?? ''} onChange={e => updateSquare(pos, 'description', e.target.value)}
-                      placeholder="Description (optional)" rows={2}
-                      style={{ background: '#1a1a1a', border: '1px solid #444', color: '#fff', borderRadius: 4, padding: '4px 8px', fontSize: 11, width: '100%', resize: 'vertical' }} />
-                    {config.free_space_enabled && (
-                      <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 11, color: 'var(--text-dim)', cursor: 'pointer' }}>
-                        <input type="checkbox" checked={sq.is_free_space} onChange={e => {
-                          if (e.target.checked) {
-                            setSquares(prev => prev.map(s => ({
-                              ...s,
-                              is_free_space: s.position === pos,
-                              label: s.position === pos ? 'FREE' : s.is_free_space ? `Square ${s.position + 1}` : s.label,
-                            })));
-                          } else {
-                            updateSquare(pos, 'is_free_space', false);
-                          }
-                        }} />
-                        Free Space
-                      </label>
-                    )}
-                  </div>
-                )}
+                {isEditing && !editInPanel && tileEditor(sq)}
               </div>
             );
           })}
         </div>
       ))}
+      </div>
+      </div>
+
+      {editInPanel && editingSquare && (
+        <div style={{ position: 'sticky', bottom: 12, zIndex: 10, marginTop: 12, background: '#111', border: `2px solid ${tc}`, borderRadius: 8, padding: 14 }}>
+          <div style={{ display: 'flex', alignItems: 'center', marginBottom: 8, fontSize: 13, fontWeight: 700, color: '#fff' }}>
+            Editing row {Math.floor(editingSquare.position / size) + 1}, column {editingSquare.position % size + 1}
+            <button onClick={() => setEditingIdx(null)}
+              style={{ marginLeft: 'auto', background: 'none', border: '1px solid #444', color: '#aaa', borderRadius: 6, padding: '4px 10px', fontSize: 12, cursor: 'pointer' }}>
+              Done
+            </button>
+          </div>
+          {tileEditor(editingSquare, true)}
+        </div>
+      )}
 
       <div style={{ marginTop: 8, display: 'flex', gap: 20, fontSize: 12, color: 'var(--text-dim)' }}>
-        {(config.diag1_value ?? 0) > 0 && <span>↘ Diagonal: {config.diag1_value}pts</span>}
-        {(config.diag2_value ?? 0) > 0 && <span>↙ Diagonal: {config.diag2_value}pts</span>}
+        {showDiagonals && (config.diag1_value ?? 0) > 0 && <span>↘ Diagonal: {config.diag1_value}pts</span>}
+        {showDiagonals && (config.diag2_value ?? 0) > 0 && <span>↙ Diagonal: {config.diag2_value}pts</span>}
       </div>
 
       {/* ── Line Values section ── */}
@@ -286,10 +319,10 @@ function BoardBuilder({ squares, setSquares, config, setConfig, onSaveSquares, s
           </div>
         </div>
         <p style={{ fontSize: 12, color: 'var(--text-dim)', marginBottom: 16 }}>
-          Bonus points awarded when a player/team completes a line. Set to 0 to disable a line bonus. CSV keys: row1–row5, col1–col5, diag1, diag2.
+          Bonus points awarded when a player/team completes a line. A line set to 0 still counts as a bingo, it just pays nothing. CSV keys: row1–row{size}, col1–col{size}{showDiagonals ? ', diag1, diag2' : ''}.
         </p>
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))', gap: 10 }}>
-          {LINE_KEYS.map(({ key, label }) => (
+          {getLineKeys(config).map(({ key, label }) => (
             <div key={key}>
               <label style={{ display: 'block', fontSize: 11, color: 'var(--text-dim)', marginBottom: 4 }}>{label}</label>
               <input type="number" min={0} value={config[key] ?? 0}
@@ -350,7 +383,7 @@ function ConfigTab({ config, setConfig, onSave, saving }) {
       <div style={{ marginBottom: 12 }}>
         <label style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer', fontSize: 14, color: '#fff' }}>
           <input type="checkbox" checked={!!config.free_space_enabled} onChange={e => setConfig(p => ({ ...p, free_space_enabled: e.target.checked }))} />
-          Free Space in Center (position 13)
+          Free Space (choose its tile on the Board Tiles tab)
         </label>
       </div>
 
@@ -497,6 +530,7 @@ export default function BingoEditPage() {
   const [squares, setSquares] = useState([]);
   const [players, setPlayers] = useState([]);
   const [teams, setTeams] = useState([]);
+  const [sizeLocked, setSizeLocked] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState(null);
@@ -505,26 +539,30 @@ export default function BingoEditPage() {
 
   useEffect(() => {
     (async () => {
-      const [{ data: cfg }, { data: sqs }, { data: pls }, { data: tms }, { data: ev }] = await Promise.all([
+      const [{ data: cfg }, { data: sqs }, { data: pls }, { data: tms }, { data: ev }, { count: entryCount }, { count: commitCount }] = await Promise.all([
         supabase.from('bingo_config').select('*').eq('event_id', eventId).single(),
         supabase.from('bingo_squares').select('*').eq('event_id', eventId).order('position'),
         supabase.from('bingo_players').select('*').eq('event_id', eventId).order('sort_order'),
         supabase.from('bingo_teams').select('*').eq('event_id', eventId).order('sort_order'),
         supabase.from('events').select('name').eq('id', eventId).single(),
+        supabase.from('bingo_score_entries').select('id', { count: 'exact', head: true }).eq('event_id', eventId),
+        supabase.from('bingo_commits').select('id', { count: 'exact', head: true }).eq('event_id', eventId),
       ]);
       const hooks = await getEventWebhooks(eventId);
       setConfig({ ...(cfg ?? {}), discord_webhook_url: hooks.overall });
-      setSquares(sqs?.length > 0 ? sqs : defaultSquares(cfg?.free_space_enabled ?? true));
+      setSquares(sqs?.length > 0 ? sqs : buildDefaultSquares(getBoardSize(cfg), cfg?.free_space_enabled ?? true));
       setPlayers(pls ?? []);
       setTeams(mergeTeamHooks(tms, hooks));
       setEventName(ev?.name ?? '');
+      setSizeLocked((entryCount ?? 0) + (commitCount ?? 0) > 0);
       setLoading(false);
     })();
   }, [eventId]);
 
   const saveConfig = async () => {
     setSaving(true);
-    const { discord_webhook_url, ...cfgRow } = config;
+    // Board size is only saved together with its tiles (Save Board)
+    const { discord_webhook_url, board_size, ...cfgRow } = config;
     const { error } = await supabase.from('bingo_config').update(cfgRow).eq('event_id', eventId);
     if (error) { setSaving(false); return flash(error.message, true); }
     try { await setEventWebhook(eventId, 'overall', null, discord_webhook_url); }
@@ -534,24 +572,25 @@ export default function BingoEditPage() {
     await logAudit({ actor: profile, eventType: 'config_change', action: `Saved bingo config for "${eventName}"`, eventId, eventName });
   };
 
-  // saveSquares also saves line values (they live in bingo_config)
+  // Saves size, diagonals, line values and tiles in one transaction. Existing tiles
+  // are updated in place: deleting them would also delete their score entries.
   const saveSquares = async () => {
     setSaving(true);
-    // Save line values to bingo_config first
-    const lineValueUpdate = {};
-    LINE_KEYS.forEach(({ key }) => { lineValueUpdate[key] = config[key] ?? 0; });
-    const { error: cfgErr } = await supabase.from('bingo_config').update(lineValueUpdate).eq('event_id', eventId);
-    if (cfgErr) { setSaving(false); return flash(cfgErr.message, true); }
-
-    await supabase.from('bingo_squares').delete().eq('event_id', eventId);
-    const toInsert = squares.map(({ id, _isNew, ...s }) => ({ ...s, event_id: eventId }));
-    const { error } = await supabase.from('bingo_squares').insert(toInsert);
+    const size = getBoardSize(config);
+    const { error } = await supabase.rpc('save_bingo_board', {
+      p_event_id: eventId,
+      p_board_size: size,
+      p_diagonals: diagonalsOn(config),
+      p_line_values: Object.fromEntries(getLineKeys(config).map(({ key }) => [key, Number(config[key]) || 0])),
+      p_squares: squares.map(({ id, position, label, description, point_value, is_free_space }) =>
+        ({ id: id ?? null, position, label, description, point_value, is_free_space })),
+    });
     setSaving(false);
     if (error) return flash(error.message, true);
     const { data } = await supabase.from('bingo_squares').select('*').eq('event_id', eventId).order('position');
     setSquares(data ?? []);
-    flash('Board and line values saved.');
-    await logAudit({ actor: profile, eventType: 'config_change', action: `Saved bingo board for "${eventName}"`, eventId, eventName });
+    flash(`${size}×${size} board and line values saved.`);
+    await logAudit({ actor: profile, eventType: 'config_change', action: `Saved ${size}×${size} bingo board (diagonals ${diagonalsOn(config) ? 'on' : 'off'}) for "${eventName}"`, eventId, eventName });
   };
 
   const savePlayersTeams = async () => {
@@ -593,9 +632,10 @@ export default function BingoEditPage() {
   // ── Square CSV import/export ──────────────────────────────
   const importSquares = async (rows) => {
     let imported = 0, errors = [];
+    const size = getBoardSize(config);
     const parsed = rows.map(row => {
       const pos = parseInt(row['position']);
-      if (isNaN(pos) || pos < 0 || pos > 24) { errors.push(`Invalid position: "${row['position']}"`); return null; }
+      if (isNaN(pos) || pos < 0 || pos >= size * size) { errors.push(`Invalid position: "${row['position']}"`); return null; }
       return {
         position: pos,
         label: row['label']?.trim() || `Square ${pos + 1}`,
@@ -626,7 +666,7 @@ export default function BingoEditPage() {
   // ── Line values CSV import/export ─────────────────────────
   const importLineValues = async (rows) => {
     let imported = 0, errors = [];
-    const validKeys = new Set(LINE_KEYS.map(({ key }) => key.replace('_value', '')));
+    const validKeys = new Set(getLineKeys(config).map(({ key }) => key.replace('_value', '')));
     const updates = {};
     for (const row of rows) {
       const line = row['line']?.trim().toLowerCase();
@@ -646,7 +686,7 @@ export default function BingoEditPage() {
     downloadCSV(
       `bingo_line_values_${eventId}.csv`,
       ['line', 'value'],
-      LINE_KEYS.map(({ key, label }) => ({ line: key.replace('_value', ''), value: config[key] ?? 0 }))
+      getLineKeys(config).map(({ key }) => ({ line: key.replace('_value', ''), value: config[key] ?? 0 }))
     );
   };
 
@@ -782,7 +822,7 @@ export default function BingoEditPage() {
             onSaveSquares={saveSquares} saving={saving}
             onImportSquares={importSquares} onExportSquares={exportSquares}
             onImportLineValues={importLineValues} onExportLineValues={exportLineValues}
-            eventId={eventId}
+            sizeLocked={sizeLocked}
           />
         )}
         {tab === 'config' && (
